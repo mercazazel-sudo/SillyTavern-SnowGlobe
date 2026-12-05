@@ -1,0 +1,14 @@
+{
+  "display_name": "Снежный шар",
+  "loading_order": 10,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Azazel",
+  "version": "1.2.0",
+  "minimum_client_version": "1.18.0",
+  "auto_update": true,
+  "hooks": {
+    "activate": "init"
+  },
+  "homePage": "https://github.com/mercazazel-sudo/SillyTavern-SnowGlobe"
+}

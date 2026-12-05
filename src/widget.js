@@ -1,0 +1,359 @@
+/** Шар на экране Таверны: рисование, жесты, выбор фигурки. */
+import { createSnow } from './snow.js';
+import { report } from './guard.js';
+import { FIGURES, DEFAULTS } from './settings.js';
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const asset = name => new URL(`../assets/${name}.webp`, import.meta.url).href;
+/** Размеры картинки стекла и круг внутри неё, в её пикселях. */
+const ART = { w: 540, h: 693, cx: 270, cy: 270, r: 264 };
+const RATIO = ART.h / ART.w;
+const BASE_WIDTH = 104;
+const GAP = 8;
+const TAP_SLOP = 8;
+const HOLD_MS = 480;
+/** Насколько закреплённый шар отклоняется в сторону, px. */
+const SWING = 34;
+/** Отступы, чтобы шар не лез на верхнюю панель и поле ввода. */
+function insets(doc) {
+  const win = doc.defaultView;
+  const top = doc.querySelector('#top-bar')?.getBoundingClientRect();
+  const field = doc.querySelector('#form_sheld');
+  const form = field?.getBoundingClientRect();
+  // на главной Колизея поле ввода спрятано через visibility, но место занимает: это не преграда
+  const seen = !!form?.height && win.getComputedStyle(field).visibility !== 'hidden';
+  return {
+    topBar: top?.height ? top.bottom : 40,
+    bottomInput: seen ? Math.max(0, win.innerHeight - form.top) : 0,
+  };
+}
+
+export function createGlobe(doc, { settings, save, onFigure }) {
+  const window = doc.defaultView;
+  const raf = fn => window.requestAnimationFrame(fn), caf = n => window.cancelAnimationFrame(n);
+  const later = (fn, ms) => window.setTimeout(fn, ms), forget = n => window.clearTimeout(n);
+  const document = doc;
+  document.querySelectorAll('.wsg-globe, .wsg-menu').forEach(old => old.remove());
+
+  const node = Object.assign(document.createElement('div'), { className: 'wsg-globe', tabIndex: 0, hidden: true });
+  node.setAttribute('role', 'button');
+  const canvas = document.createElement('canvas');
+  node.append(canvas);
+  const menu = Object.assign(document.createElement('div'), { className: 'wsg-menu', hidden: true });
+  document.body.append(node, menu);
+
+  const ctx = canvas.getContext('2d');
+  const snow = createSnow();
+  const images = new Map();
+  let layers = null, building = 0;
+  const size = { w: 0, h: 0 };
+  const pos = { x: 0, y: 0 };
+  const rock = { x: 0, v: 0 };                       // качание из стороны в сторону
+  const last = { x: 0, y: 0, vx: 0, vy: 0, time: 0 };
+  let drag = null, frame = 0, hold = 0;
+
+  const figure = () => (FIGURES[settings.figure] ? settings.figure : DEFAULTS.figure);
+
+  function load(src) {
+    if (!images.has(src)) {
+      const img = new window.Image();
+      images.set(src, new Promise((resolve, reject) => {
+        img.onload = () => resolve(img);
+        img.onerror = () => { images.delete(src); reject(new Error(`не загрузилась картинка ${src}`)); };
+        img.src = src;
+      }));
+    }
+    return images.get(src);
+  }
+
+  /* Неподвижные слои под нынешний размер: пейзаж с фигурой и стекло с подставкой. */
+  async function build() {
+    const turn = ++building;
+    const spec = FIGURES[figure()];
+    try {
+      const [glass, back, fig] = await Promise.all([load(asset('snowglobe')), load(asset('snowglobe-back')), load(asset(spec.file))]);
+      if (turn !== building) return;
+      const pixels = Math.round(size.w * Math.min(window.devicePixelRatio || 1, 3));
+      const scale = pixels / ART.w;
+      const layer = paintLayer => {
+        const c = document.createElement('canvas');
+        c.width = pixels;
+        c.height = Math.round(pixels * RATIO);
+        const g = c.getContext('2d');
+        g.imageSmoothingQuality = 'high';
+        g.setTransform(scale, 0, 0, scale, 0, 0);
+        paintLayer(g);
+        return c;
+      };
+      const { cx, cy, r } = ART;
+      layers = {
+        scale,
+        glass: layer(g => g.drawImage(glass, 0, 0, ART.w, ART.h)),
+        back: layer(g => {
+          g.beginPath();
+          g.arc(cx, cy, r, 0, Math.PI * 2);
+          g.clip();
+          g.drawImage(back, cx - r, cy - r, r * 2, r * 2);
+          const foot = cy + r * 0.62, h = spec.h * r, w = h * fig.naturalWidth / fig.naturalHeight;
+          g.save();
+          g.translate(cx, foot - 2);
+          g.scale(1, 0.12);
+          const shade = g.createRadialGradient(0, 0, 0, 0, 0, w * 0.46);
+          shade.addColorStop(0, 'rgba(70, 95, 130, .32)');
+          shade.addColorStop(1, 'rgba(70, 95, 130, 0)');
+          g.fillStyle = shade;
+          g.beginPath();
+          g.arc(0, 0, w * 0.46, 0, Math.PI * 2);
+          g.fill();
+          g.restore();
+          g.drawImage(fig, cx - w / 2, foot - h, w, h);
+        }),
+      };
+      canvas.width = layers.back.width;
+      canvas.height = layers.back.height;
+      paint();
+      wake();
+    } catch (error) { report('картинки', error); }
+  }
+
+  function paint() {
+    if (!layers) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(layers.back, 0, 0);
+    ctx.setTransform(layers.scale, 0, 0, layers.scale, 0, 0);
+    ctx.fillStyle = '#fff';
+    for (const f of snow.flakes) {
+      ctx.globalAlpha = f.resting ? 0.75 : 0.55 + f.depth * 0.45;
+      ctx.beginPath();
+      ctx.arc(ART.cx + f.x * ART.r, ART.cy + f.y * ART.r, f.size * ART.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(layers.glass, 0, 0);
+  }
+
+  /* ───────── место и размер ───────── */
+  function bounds() {
+    const edge = insets(doc);
+    const minY = edge.topBar + GAP;
+    return {
+      minX: GAP,
+      maxX: Math.max(GAP, window.innerWidth - size.w - GAP),
+      minY,
+      maxY: Math.max(minY, window.innerHeight - edge.bottomInput - size.h - GAP),
+    };
+  }
+
+  function moveTo(x, y) {
+    const b = bounds();
+    pos.x = clamp(x, b.minX, b.maxX);
+    pos.y = clamp(y, b.minY, b.maxY);
+    node.style.left = `${pos.x}px`;
+    node.style.top = `${pos.y}px`;
+  }
+
+  function restore() {
+    const b = bounds();
+    node.classList.toggle('is-pinned', !!settings.pinned);
+    if (settings.pinned && settings.at) moveTo(settings.at.x, settings.at.y);
+    else moveTo(b.minX + settings.x * (b.maxX - b.minX), b.minY + settings.y * (b.maxY - b.minY));
+    Object.assign(last, { x: pos.x, y: pos.y, vx: 0, vy: 0, time: 0 });   // перестановка не считается ударом
+  }
+
+  function remember() {
+    const b = bounds();
+    settings.x = b.maxX > b.minX ? (pos.x - b.minX) / (b.maxX - b.minX) : 0;
+    settings.y = b.maxY > b.minY ? (pos.y - b.minY) / (b.maxY - b.minY) : 0;
+    save();
+  }
+
+  function apply() {
+    node.setAttribute('aria-label', 'Снежный шар: нажми, чтобы встряхнуть');
+    node.hidden = !settings.enabled;
+    if (node.hidden) {
+      closeMenu();
+      caf(frame);
+      frame = 0;
+      return;
+    }
+    size.w = Math.round(BASE_WIDTH * clamp(Number(settings.scale) || 100, 60, 200) / 100);
+    size.h = Math.round(size.w * RATIO);
+    node.style.width = `${size.w}px`;
+    node.style.height = `${size.h}px`;
+    restore();
+    build();
+  }
+
+  /* ───────── движение ───────── */
+  function tick(now) {
+    frame = 0;
+    try {
+      const dt = last.time ? clamp((now - last.time) / 1000, 0.001, 0.05) : 1 / 60;
+      if (!(drag?.pinned && drag.moved)) {
+        rock.v += (-rock.x * 170 - rock.v * 5) * dt;
+        rock.x += rock.v * dt;
+      }
+      const x = pos.x + rock.x;
+      const radius = Math.max(20, size.w * ART.r / ART.w);
+      const vx = last.vx + ((x - last.x) / dt - last.vx) * 0.5;      // сглаживание: палец присылает позиции рывками
+      const vy = last.vy + ((pos.y - last.y) / dt - last.vy) * 0.5;
+      snow.jolt(clamp((vx - last.vx) / radius, -9, 9) * 0.6, clamp((vy - last.vy) / radius, -9, 9) * 0.6);
+      Object.assign(last, { x, y: pos.y, vx, vy, time: now });
+      const alive = snow.step(dt);
+      const calm = Math.abs(rock.x) < 0.15 && Math.abs(rock.v) < 2;
+      node.style.transform = calm ? '' : `translateX(${rock.x.toFixed(1)}px) rotate(${clamp(rock.x * 0.8, -16, 16).toFixed(2)}deg)`;
+      paint();
+      if (alive || drag || !calm) wake();
+      else { Object.assign(rock, { x: 0, v: 0 }); last.time = 0; }
+    } catch (error) { report('кадр', error); }
+  }
+
+  const wake = () => { if (!frame && !node.hidden) frame = raf(tick); };
+
+  function shake() {
+    snow.stir(0.8);
+    rock.v += (Math.random() < 0.5 ? -1 : 1) * 230;
+    wake();
+  }
+
+  /* ───────── выбор фигурки ───────── */
+  const closeMenu = () => { menu.hidden = true; };
+
+  function openMenu() {
+    menu.textContent = '';
+    for (const [key, spec] of Object.entries(FIGURES)) {
+      const button = Object.assign(document.createElement('button'), { type: 'button', title: spec.label });
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-pressed', String(key === figure()));
+      button.append(Object.assign(document.createElement('img'), { src: asset(spec.file), alt: '' }));
+      button.addEventListener('click', () => {
+        settings.figure = key;
+        save();
+        onFigure?.(key);
+        closeMenu();
+        build().then(shake);
+      });
+      menu.append(button);
+    }
+    const pin = Object.assign(document.createElement('button'), { type: 'button', className: 'wsg-pin', innerHTML: '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" fill="currentColor"><path d="M8 2h8v2h-1.5l.7 7.2c1.8.8 2.8 2.2 2.8 3.8v1h-5v5l-1 2-1-2v-5H6v-1c0-1.6 1-3 2.8-3.8L9.5 4H8z"/></svg>' });
+    pin.title = settings.pinned ? 'Открепить' : 'Закрепить';
+    pin.setAttribute('aria-label', pin.title);
+    pin.setAttribute('aria-pressed', String(!!settings.pinned));
+    pin.addEventListener('click', () => {
+      settings.pinned = !settings.pinned;
+      settings.at = settings.pinned ? { x: pos.x, y: pos.y } : null;
+      if (!settings.pinned) remember(); else save();
+      closeMenu();
+      restore();
+      shake();
+    });
+    menu.append(pin);
+    const home = Object.assign(document.createElement('button'), { type: 'button', textContent: '↗', title: 'Вернуть в угол' });
+    home.setAttribute('aria-label', home.title);
+    home.addEventListener('click', goHome);
+    menu.append(home);
+    menu.hidden = false;
+    const edge = insets(doc);
+    const w = menu.offsetWidth, h = menu.offsetHeight;
+    const below = pos.y + size.h + 6;
+    const fits = below + h <= window.innerHeight - edge.bottomInput;
+    menu.style.left = `${clamp(pos.x + size.w / 2 - w / 2, GAP, Math.max(GAP, window.innerWidth - w - GAP))}px`;
+    menu.style.top = `${fits ? below : Math.max(edge.topBar, pos.y - h - 6)}px`;
+  }
+
+  function goHome() {
+    Object.assign(settings, { x: DEFAULTS.x, y: DEFAULTS.y });
+    save();
+    closeMenu();
+    settings.at = null;
+    if (node.hidden) return;
+    restore();
+    if (settings.pinned) { settings.at = { x: pos.x, y: pos.y }; save(); }
+    shake();
+  }
+
+  /* ───────── жесты ───────── */
+  node.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || drag) return;
+    event.preventDefault();
+    drag = { id: event.pointerId, sx: event.clientX, sy: event.clientY, ox: pos.x, oy: pos.y, moved: false, held: false, wasOpen: !menu.hidden, pinned: !!settings.pinned };
+    closeMenu();
+    try { node.setPointerCapture(event.pointerId); } catch (error) { report('захват указателя', error); }
+    forget(hold);
+    hold = later(() => {
+      if (!drag || drag.moved) return;
+      drag.held = true;
+      try { openMenu(); } catch (error) { report('меню', error); }
+    }, HOLD_MS);
+    wake();
+  });
+
+  node.addEventListener('pointermove', event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const dx = event.clientX - drag.sx, dy = event.clientY - drag.sy;
+    if (!drag.moved && Math.hypot(dx, dy) < TAP_SLOP) return;
+    drag.moved = true;
+    forget(hold);
+    closeMenu();
+    if (drag.pinned) Object.assign(rock, { x: SWING * Math.tanh(dx / SWING), v: 0 });
+    else moveTo(drag.ox + dx, drag.oy + dy);
+    wake();
+  });
+
+  function release(event) {
+    if (!drag || event.pointerId !== drag.id) return;
+    const { moved, held, wasOpen, pinned } = drag;
+    drag = null;
+    forget(hold);
+    if (moved) { if (!pinned) remember(); }
+    else if (!held && !wasOpen && event.type === 'pointerup') shake();
+    wake();
+  }
+  node.addEventListener('pointerup', release);
+  node.addEventListener('pointercancel', release);
+  node.addEventListener('contextmenu', event => event.preventDefault());
+  node.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); shake(); }
+    else if (event.key === 'ContextMenu') { event.preventDefault(); openMenu(); }
+    else if (event.key === 'Escape') closeMenu();
+  });
+  // жесты на шаре и меню не должны листать чат под ними
+  for (const el of [node, menu]) {
+    for (const type of ['click', 'mousedown', 'touchstart', 'touchmove', 'touchend']) el.addEventListener(type, event => event.stopPropagation(), { passive: true });
+  }
+  const outside = event => {
+    if (!menu.hidden && !menu.contains(event.target) && !node.contains(event.target)) closeMenu();
+  };
+  document.addEventListener('pointerdown', outside, true);
+  const reflow = () => { if (!node.hidden) { closeMenu(); restore(); } };
+  window.addEventListener('resize', reflow);
+  // поле ввода появляется и растёт без resize окна: раз в секунду сверяемся
+  let floor = insets(doc).bottomInput;
+  const watch = window.setInterval(() => {
+    try {
+      const next = insets(doc).bottomInput;
+      if (next === floor || drag) return;
+      floor = next;
+      reflow();
+    } catch (error) { report('отступы', error); }
+  }, 1000);
+
+  apply();
+
+  return {
+    apply,
+    shake,
+    goHome,
+    destroy() {
+      caf(frame);
+      forget(hold);
+      window.clearInterval(watch);
+      document.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('resize', reflow);
+      node.remove();
+      menu.remove();
+    },
+  };
+}
