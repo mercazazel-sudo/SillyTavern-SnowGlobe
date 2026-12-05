@@ -26,7 +26,7 @@ export function createPanel(doc, { settings, save, globe }) {
           <span>Фигурка внутри</span>
           <select class="text_pole" data-key="figure"></select>
         </label>
-        <small>Нажатие: встряхнуть. Перетаскивание: переместить. Долгое нажатие: фигурки и булавка. Закреплённый шар только качается на месте.</small>
+        <small>Нажатие: встряхнуть. Перетаскивание: переместить. Долгое нажатие: фигурки и булавка. Закреплённый шар ходит за пальцем по кругу на месте.</small>
         <div class="snowglobe-row">
           <button type="button" class="menu_button" data-act="shake">Встряхнуть</button>
           <button type="button" class="menu_button" data-act="home">Вернуть в угол</button>

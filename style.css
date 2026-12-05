@@ -52,5 +52,5 @@
 
 .snowglobe-panel select { flex: 1; max-width: 200px; margin: 0; }
 .wsg-menu { z-index: 30001; }
-.wsg-globe.is-pinned { cursor: ew-resize; }
+.wsg-globe.is-pinned { cursor: move; }
 .wsg-menu .wsg-pin svg { pointer-events: none; }
